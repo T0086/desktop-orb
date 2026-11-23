@@ -2,9 +2,11 @@ const { app, BrowserWindow, Menu, ipcMain, screen } = require('electron')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const http = require('node:http')
+const { execFile } = require('node:child_process')
 
 const CONFIG_PATH = path.join(__dirname, 'config.json')
-const BALL = 76
+const BALL = 96
 const PANEL_W = 380
 const PANEL_H = 460
 const BUBBLE_W = 240
@@ -298,8 +300,23 @@ function createWindow() {
     ? clamp(cfg.position.x, cfg.position.y, BALL, BALL)
     : clamp(d.x + d.width - BALL - 24, d.y + d.height - BALL - 24, BALL, BALL)
 
+  // 记忆里的位置可能是在旧分辨率/旧缩放/另一块屏上存的；clamp 用的是 display
+  // 而这里是 workArea，两者不一定重合，所以再按 workArea 硬夹一次，别让窗口
+  // 半截落在屏幕外（那样看上去就是一块被切掉的正方形）。
+  pos.x = Math.min(Math.max(pos.x, d.x), Math.max(d.x, d.x + d.width - BALL))
+  pos.y = Math.min(Math.max(pos.y, d.y), Math.max(d.y, d.y + d.height - BALL))
+
   ballPos = { x: pos.x, y: pos.y }
-  snapEdge = null
+  // 上次退出时是贴边状态的话，启动就恢复成"只露 PEEK"——
+  // 不能把 snapEdge 清空，否则它会整块杵在桌面上，要等鼠标划过才收回去。
+  snapEdge = edgeOf(pos.x, pos.y)
+  if (snapEdge) {
+    const rest = edgeRestPos(snapEdge, ballPos.x, ballPos.y)
+    ballPos = rest
+    const hid = hiddenPosition(snapEdge, rest.x, rest.y)
+    pos.x = hid.x
+    pos.y = hid.y
+  }
   panelOpen = false
   bubbleOpen = false
   win = new BrowserWindow({
@@ -322,6 +339,25 @@ function createWindow() {
   win.setAlwaysOnTop(true, 'screen-saver')
   win.loadFile(path.join(__dirname, 'index.html'))
   win.on('closed', () => { win = null })
+
+  // 2026-11-23 KJ：全屏游戏时鼠标会滑到球上，一点就弹面板。beacon 那边每 300ms 查一次全屏，
+  // 变化时写这个文件；这边跟着开关 setIgnoreMouseEvents —— 全屏时整窗不吃鼠标，下面的游戏照收。
+  const fsStatePath = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'desktop-orb', 'fullscreen.json')
+  let lastFullscreen = null
+  const fsTimer = setInterval(() => {
+    let on
+    try {
+      on = /"fullscreen"\s*:\s*true/.test(fs.readFileSync(fsStatePath, 'utf8'))
+    } catch (e) { return }
+    if (on === lastFullscreen) return
+    lastFullscreen = on
+    if (!win) return
+    try {
+      if (on) win.setIgnoreMouseEvents(true, { forward: true })
+      else win.setIgnoreMouseEvents(false)
+    } catch (e) {}
+  }, 500)
+  win.on('closed', () => { try { clearInterval(fsTimer) } catch (e) {} })
 
   // 球就是整个应用：窗口被关掉不该等于进程结束。拦下关闭，只当一次"归位"。
   win.on('close', (e) => {
@@ -586,6 +622,13 @@ ipcMain.on('orb:contextMenu', () => {
       },
     },
     {
+      label: '虚拟机状态',
+      click: () => {
+        // 现算详情：这里带秒数，不能用缓存的那份
+        if (win) win.webContents.send('orb:tell', '🖥 ' + vmSnapshot().detail)
+      },
+    },
+    {
       label: '练字',
       click: () => { if (win) win.webContents.send('orb:poem') },
     },
@@ -625,6 +668,8 @@ ipcMain.on('orb:contextMenu', () => {
 
 let lastStatus = null
 async function pollStatus() {
+  // 借用这个 500ms 的节拍顺手看一眼心跳过没过期 —— 不在别处再开一个定时器
+  syncVmLight()
   if (!win) return
   const port = readPort()
   if (!port) return
@@ -639,6 +684,212 @@ async function pollStatus() {
   } catch (e) {}
 }
 setInterval(pollStatus, 500)
+
+// ---- 虚拟机状态灯 ----
+// 宿主侧不轮询。VM 里挂着一个小脚本（C:\vm-hb.ps1，计划任务「VM心跳」开机起），
+// 每 10 秒往这里推一次心跳，顺便报微信和桥的进程还在不在 —— 宿主只负责收。
+// 比查 Hyper-V 强的地方：它测的是「微信那一套还活着」，不只是 VM 的电源状态。
+//
+// 「心跳停了」也不需要额外定时器：下面 pollStatus 本来就有 500ms 的节拍，
+// 顺手看一眼最后一次心跳是多久以前就够了。不新开 timer，也不 spawn powershell。
+const VM_PORT = 49787
+// 绑 Hyper-V 默认交换机的宿主地址：只有这台 VM 连得上，局域网里的别人碰不到。
+// ⚠ 这个地址**宿主重启后会变**（2026-11-18 早上从 172.26.144.1 变成 172.17.208.1，
+// 当时三处写死的地方一起失效：orb 监听、端口转发、防火墙远端范围）。所以现查。
+const VM_STALE_MS = 30000   // 心跳 10 秒一次，连丢三次就当它死了
+
+function switchIPv4() {
+  const ifaces = os.networkInterfaces()
+  const names = Object.keys(ifaces).filter((n) => /vEthernet/i.test(n))
+  // "Default Switch" 优先，其余 vEthernet 次之
+  names.sort((a, b) => (/default switch/i.test(b) ? 1 : 0) - (/default switch/i.test(a) ? 1 : 0))
+  for (const n of names) {
+    for (const a of ifaces[n] || []) {
+      const v4 = a.family === 'IPv4' || a.family === 4
+      if (v4 && !a.internal && a.address && a.address !== '0.0.0.0') return a.address
+    }
+  }
+  return ''
+}
+const VM_BIND = switchIPv4() || '172.26.144.1'
+tunnelLog(`交换机地址：${VM_BIND || '（没找到，用兜底）'}`)
+
+let vmBeat = { at: 0, bridge: 0, wechat: 0 }
+// undefined：还没算过。null=灰（还没收到心跳）/ true=绿 / false=红
+let vmOk
+
+function vmSnapshot() {
+  if (!vmBeat.at) return { ok: null, detail: '还没收到虚拟机的心跳' }
+  const age = Date.now() - vmBeat.at
+  const secs = Math.round(age / 1000)
+  if (age > VM_STALE_MS) return { ok: false, detail: `虚拟机已经 ${secs} 秒没心跳了` }
+  if (!vmBeat.wechat) return { ok: false, detail: `${secs} 秒前还有心跳，但微信进程没了` }
+  if (!vmBeat.bridge) return { ok: false, detail: `${secs} 秒前还有心跳，但微信桥没了` }
+  return { ok: true, detail: `虚拟机在跑，微信和桥都活着（${secs} 秒前心跳）` }
+}
+
+// 只在绿/红/灰**变了**的时候推给渲染进程：详情里的秒数每秒都在变，
+// 按详情去推等于每 500ms 刷一次窗口，没必要。
+function syncVmLight() {
+  const next = vmSnapshot()
+  if (next.ok === vmOk) return
+  vmOk = next.ok
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('orb:vm', next) } catch (e) {}
+  }
+}
+
+const vmServer = http.createServer((req, res) => {
+  if (req.method !== 'POST' || !String(req.url || '').startsWith('/vm-hb')) {
+    res.writeHead(404)
+    res.end()
+    return
+  }
+  let body = ''
+  req.on('data', (chunk) => {
+    body += chunk
+    if (body.length > 4096) { try { req.destroy() } catch (e) {} }
+  })
+  req.on('end', () => {
+    try {
+      const d = JSON.parse(body)
+      vmBeat = { at: Date.now(), bridge: Number(d.bridge) || 0, wechat: Number(d.wechat) || 0 }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"ok":true}')
+      syncVmLight()
+    } catch (e) {
+      res.writeHead(400)
+      res.end()
+    }
+  })
+})
+
+function listenVm() {
+  vmServer.listen(VM_PORT, VM_BIND, () => {
+    console.log(`[orb] 等虚拟机心跳：${VM_BIND}:${VM_PORT}`)
+  })
+}
+// 上一条 orb 刚被杀掉时端口可能还没完全放开，撞上 EADDRINUSE 就过几秒再试 ——
+// 不重试的话灯会永远灰着，而灰着看起来跟「没事」一样。
+vmServer.on('error', (e) => {
+  console.error('[orb] 心跳端口出错：', e && e.message)
+  if (e && e.code === 'EADDRINUSE') setTimeout(listenVm, 3000)
+})
+listenVm()
+
+ipcMain.handle('orb:vmStatus', () => vmSnapshot())
+
+// ---- 让 VM 那条隧道跟着 DSH 的端口走 ----
+// DSH 每次重启都会换一个 Web 端口，而 VM 里的桥把 `172.26.144.1:49784` 写死在
+// 启动脚本里；49784 只是宿主上的一条端口转发（portproxy）。不跟着改的话 DSH 一
+// 重启，微信桥就悄悄连不上了 —— 而状态灯还是绿的（VM 里进程一个都没少）。
+//
+// orb 和 DSH 同生共死，所以对账放在这里，只在启动时做一次：不新开定时器。
+// 端口优先读 DSH_WEB_URL；不保证这个变量会传给 orb（它不是 DSH 给子进程注入的
+// 那套），所以还有一个兜底：问 DSH 的进程自己在听哪个 HTTP 端口。
+function tunnelLog(line) {
+  try {
+    const dir = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'desktop-orb')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.appendFileSync(path.join(dir, 'tunnel.log'), `[${new Date().toISOString()}] ${line}\n`)
+  } catch (e) {}
+}
+
+function applyPortProxy(port) {
+  // listenaddress 用现查到的交换机地址，不能写死 —— 它每次宿主重启都可能变
+  const tail = [`listenaddress=${VM_BIND}`, 'listenport=49784', 'connectaddress=127.0.0.1', `connectport=${port}`]
+  execFile('netsh', ['interface', 'portproxy', 'set', 'v4tov4', ...tail], { windowsHide: true, timeout: 10000 }, (err) => {
+    if (!err) { tunnelLog(`已指向 ${port}（set）`); return }
+    // set 只能改已存在的条目，条目被清过就补一条
+    execFile('netsh', ['interface', 'portproxy', 'add', 'v4tov4', ...tail], { windowsHide: true, timeout: 10000 }, (err2) => {
+      tunnelLog(err2 ? `改转发失败 → ${port}：${err2.message.trim()}` : `已指向 ${port}（add）`)
+    })
+  })
+}
+
+function portFromEnv() {
+  try { return Number(new URL(String(process.env.DSH_WEB_URL || '')).port) || 0 } catch (e) { return 0 }
+}
+
+// 怎么认出哪个端口是 DSH 的 Web 服务：
+// 同一个 DSH 进程里有好几个监听端口（插件自己的服务也在），首页 `/` 会返回
+// 301/401（Web 界面要鉴权），靠状态码分不清。这条隧道只服务微信桥，所以判据就用
+// 它 —— 能应答 `/dsh-wechat-bridge/state` 且回 JSON 的那个端口，才对。
+function looksLikeDsh(port) {
+  return new Promise((resolve) => {
+    const payload = '{}'
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/dsh-wechat-bridge/state',
+      method: 'POST',
+      timeout: 2000,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+    }, (res) => {
+      let data = ''
+      res.setEncoding('utf8')
+      res.on('data', (c) => { if (data.length < 400000) data += c })
+      res.on('end', () => {
+        let parsed = false
+        try { JSON.parse(data); parsed = true } catch (e) {}
+        const ok = res.statusCode === 200 && parsed
+        tunnelLog(`  探 ${port}：${res.statusCode}${parsed ? ' JSON' : ''} ${ok ? '是它' : '不是'}`)
+        resolve(ok)
+      })
+    })
+    req.on('timeout', () => { try { req.destroy() } catch (e) {} resolve(false) })
+    req.on('error', () => resolve(false))
+    req.write(payload)
+    req.end()
+  })
+}
+
+function probeDshPort() {
+  const pid = Number(process.env.DSH_ORB_PARENT_PID || 0)
+  if (!pid) { tunnelLog('没有 DSH_ORB_PARENT_PID，跳过隧道对账'); return Promise.resolve(0) }
+  return new Promise((resolve) => {
+    execFile('netstat', ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 10000 }, async (err, stdout) => {
+      if (err) { tunnelLog('netstat 失败：' + err.message); return resolve(0) }
+      const ports = []
+      for (const line of String(stdout).split(/\r?\n/)) {
+        const m = line.trim().split(/\s+/)
+        if (m.length < 5 || m[3] !== 'LISTENING') continue
+        if (Number(m[4]) !== pid) continue
+        const local = String(m[1] || '')
+        const p = Number(local.slice(local.lastIndexOf(':') + 1))
+        if (p > 0 && !ports.includes(p)) ports.push(p)
+      }
+      tunnelLog(`DSH(${pid}) 在听：${ports.join(',') || '无'}`)
+      for (const p of ports) {
+        if (await looksLikeDsh(p)) return resolve(p)
+      }
+      resolve(0)
+    })
+  })
+}
+
+function syncPortProxy(第几次 = 1) {
+  const envPort = portFromEnv()
+  if (envPort) {
+    tunnelLog(`DSH_WEB_URL 给的是 ${envPort}`)
+    applyPortProxy(envPort)
+    return
+  }
+  tunnelLog('DSH_WEB_URL 没传进来，走兜底探测')
+  probeDshPort().then((p) => {
+    if (p) { applyPortProxy(p); return }
+    // 刚启动时 DSH 的微信桥插件还没挂上，任何端口探 /dsh-wechat-bridge/state 都是 404。
+    // 以前扫一遍就放弃 → 转发停在旧端口 → VM 桥静默断、灯还是绿的（2026-11-18 又栽一次）。
+    // 改成每 10 秒重试，最多 18 次（约 3 分钟），等插件挂上为止。
+    if (第几次 >= 18) {
+      tunnelLog('3 分钟仍没探到 DSH 的 Web 端口，放弃（需要手动指转发）')
+      return
+    }
+    tunnelLog(`没探到（第 ${第几次} 次），10 秒后再试`)
+    setTimeout(() => syncPortProxy(第几次 + 1), 10000)
+  })
+}
+syncPortProxy()
 
 // ---- 全局语音键：右 Alt 点一下再按住 ----
 // 这里必须用系统级键状态（koffi + GetAsyncKeyState），因为页面不在前台时
